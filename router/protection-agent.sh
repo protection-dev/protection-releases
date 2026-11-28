@@ -23,7 +23,7 @@
 # PA_SOURCED=1 loads the functions without running anything, PA_FAKE_EPOCH pins
 # the wall clock, and PA_SCAN_WAIT is how long a Merlin Wi-Fi scan is given.
 
-PA_AGENT_VERSION="1.9.2 (20)"
+PA_AGENT_VERSION="1.9.3 (21)"
 PA_ROOT="${PA_ROOT:-}"
 
 # Cadence, in seconds. One read of its own document per contact, one write per
@@ -54,6 +54,15 @@ PA_CT_MAX=20000
 # boot, joined at some unknown time before: it gets no time until it joins again.
 PA_JOIN_GAP=600
 PA_JOIN_BOOT=900
+# A device on none of the radios (a cable, or behind an extender) is listed only while
+# the agent has seen it within PA_JOIN_GAP: an ARP entry outlives a device that left by
+# hours. A REACHABLE neighbour entry was confirmed at most this long ago (the kernel
+# keeps one REACHABLE for up to 1.5 times base_reachable_time, 30 s by default).
+PA_REACHABLE_AGE=60
+# A device that was on a radio and is not any more is listed off the radios only once
+# the agent has seen it since it left: what it did over Wi-Fi says nothing about a
+# cable, so a phone that walked out is never taken for one. Remembered this long.
+PA_LEFT_KEEP=3600
 # Traffic history: 48 samples, at least 270 s apart, none older than 4 hours.
 PA_HISTORY_MAX=48
 PA_HISTORY_SPACING=270
@@ -862,14 +871,22 @@ function lanok(dev) {
 # (a port forward), so it is its download. Prints the connections with byte counts,
 # those without, and those of devices.
 #
-# The same read says which devices are live: those with a connection in the table, or
-# a neighbour entry the router confirmed lately (REACHABLE, DELAY, PROBE; STALE only
-# means it was there once). $PA_TMP.seen keeps when each live device joined: "@
-# SECONDS" (this read), then "MAC JOINED LASTSEEN", JOINED "-" when it was already there
-# before the agent could tell. A device gone longer than `gap` is dropped, so it joins
-# anew when it is back. A read more than `gap` after the previous one (the agent was
-# stopped or dormant) cannot tell who left: devices it knew keep their time, and new
-# ones get none.
+# The same read says which devices are there (live): those the router confirmed lately
+# (a neighbour entry REACHABLE), and those that sent something on a connection since
+# the previous read. Not STALE, which only means a device was there once: an entry stays
+# STALE for hours after its device has gone. Not DELAY or PROBE, the router checking,
+# which it does for a device that left too. And not a connection merely being in the
+# table: one a phone left open stays there after the phone has gone, for as long as the
+# far end keeps it, so only bytes the device itself sent since the previous read count.
+# $PA_TMP.seen keeps when each live device joined and when it was last seen: "@ SECONDS
+# SOURCE" (this read, and 1 when it could tell who is there at all: a neighbour table,
+# or a connection table with counts), then "MAC JOINED LASTSEEN", JOINED "-" when it was
+# already there before the agent could tell. LASTSEEN is the earliest the evidence can
+# date from (PA_REACHABLE_AGE before a REACHABLE entry, the previous read for bytes sent
+# since it), so a report can tell a device seen since it left a radio from one only seen
+# before. A device gone longer than `gap` is dropped, so it joins anew when it is back. A
+# read more than `gap` after the previous one (the agent was stopped or dormant) cannot
+# tell who left: devices it knew keep their time, and new ones get none.
 PA_AWK_CT='
 function hex4(g) { while (length(g) < 4) g = "0" g; return g }
 # An IPv6 address as the connection table prints it: eight groups of four digits.
@@ -893,6 +910,8 @@ function v6full(a,    p, l, r, nl, nr, lp, rp, out, sep, i) {
   for (i = 1; i <= nr; i++) { out = out sep hex4(rp[i]); sep = ":" }
   return out
 }
+# A device seen, by evidence no older than t: the latest evidence wins.
+function saw(m, t) { if (!(m in live) || t + 0 > live[m] + 0) live[m] = t }
 BEGIN { printf("@ %s\n", now) > ctout }
 FILENAME == arp {
   if (FNR == 1) next
@@ -911,11 +930,14 @@ FILENAME == neigh {
   if (!macok(m) || !lanok(ndev)) next
   if (index($1, ":") > 0) { full = v6full($1); if (full != "") host[full] = m }
   else host[$1] = m
-  if ($NF == "REACHABLE" || $NF == "DELAY" || $NF == "PROBE") live[m] = 1
+  # It answered the router lately. DELAY and PROBE are only the router checking.
+  if ($NF == "REACHABLE") saw(m, now - reach)
   next
 }
+# An agent before 1.9.3 wrote no SOURCE, and took a device for live on weaker evidence
+# (a connection merely open): when it last saw each one is not kept past this read.
 FILENAME == seen {
-  if ($1 == "@") seenat = $2
+  if ($1 == "@") { seenat = $2; trusted = ($3 != "") }
   else if (macok($1) && NF == 3 && $3 ~ /^[0-9]+$/) { sf[$1] = $2; sl[$1] = $3 }
   next
 }
@@ -962,14 +984,17 @@ FILENAME == ct {
   else if (rs in host) { m = host[rs]; d = "r" }
   else if (od in host) { m = host[od]; d = "r" }
   else next
-  # A connection in the table, counted or not, says the device is there.
-  live[m] = 1
   if (!counts) next
   if (key in pm) {
     xo = ob - po[key]; xr = rb - pb[key]
     if (xo < 0 || xr < 0) { xo = ob + 0; xr = rb + 0 }
   } else if (fresh == "1") { xo = 0; xr = 0 }
   else { xo = ob + 0; xr = rb + 0 }
+  # The device itself sent something since the previous read, so it was there after
+  # it. What came in for it proves nothing: the far end of a connection keeps sending
+  # to a phone that has gone.
+  sent = (d == "o") ? xo : xr
+  if (sent > 0 && prevat != "") saw(m, prevat)
   nlan++
   printf("%s %s %s %s %s\n", key, m, d, ob, rb) > ctout
   if (d == "o") { aup[m] += xo; adn[m] += xr } else { adn[m] += xo; aup[m] += xr }
@@ -987,16 +1012,20 @@ END {
   }
   # When each live device joined. On the first look of the boot, a device already
   # there joined with the boot if the boot was recent, else at a time nobody knows.
+  # This read could tell who is there if it had a neighbour table or counted connections.
   looked = (seenat != "" && now - seenat <= gap)
-  printf("@ %s\n", now) > seenout
+  if (ctread == "1" && (ncount > 0 || acct == "1")) src = 1
+  printf("@ %s %d\n", now, src) > seenout
   for (m in live) {
     if ((m in sf) && (!looked || now - sl[m] <= gap)) j = sf[m]
     else if (seenat != "") j = looked ? now : "-"
     else j = (up + 0 <= bootwin + 0) ? now : "-"
-    printf("%s %s %s\n", m, j, now) > seenout
+    last = live[m]
+    if ((m in sl) && sl[m] + 0 > last + 0) last = sl[m]
+    printf("%s %s %s\n", m, j, last) > seenout
   }
   # One not live this time is kept a while: a quiet minute is not leaving.
-  for (m in sf) if (!(m in live) && now - sl[m] <= gap) printf("%s %s %s\n", m, sf[m], sl[m]) > seenout
+  for (m in sf) if (trusted && !(m in live) && now - sl[m] <= gap) printf("%s %s %s\n", m, sf[m], sl[m]) > seenout
   close(seenout)
   printf("%d %d %d\n", ncount, nbare, nlan)
 }
@@ -1030,23 +1059,32 @@ pa_ct_enable() {
   return 0
 }
 
-# One read of the connection table. Sets PA_CT_STATE: ok (counted), busy (too big to
-# read this time), off (the kernel keeps no byte counts) or none (no table), and
-# PA_CT_FLOWS, the connections it had. PA_CT_FRESH tells the report this read is
-# this contact's, so it does not read the table again.
+# One read of the connection table, and of who is there. Sets PA_CT_STATE: ok
+# (counted), busy (too big to read this time), off (the kernel keeps no byte counts)
+# or none (no table), and PA_CT_FLOWS, the connections it had. PA_CT_FRESH tells the
+# report this read is this contact's, so it does not read the table again. A table
+# left unread (busy, none) stays as the previous read left it, and the neighbour
+# table alone says who is there.
 pa_ct_sample() {
   PA_CT_FRESH=1
   PA_CT_STATE=none
   PA_CT_FLOWS=0
-  pa_ct_file || return 0
-  pa_read _ctn "$PA_ROOT/proc/sys/net/netfilter/nf_conntrack_count"
-  if pa_isnum "$_ctn" && [ "$_ctn" -gt "$PA_CT_MAX" ]; then
-    PA_CT_STATE=busy
-    PA_CT_FLOWS=$_ctn
-    return 0
+  _ct=/dev/null
+  if pa_ct_file; then
+    pa_read _ctn "$PA_ROOT/proc/sys/net/netfilter/nf_conntrack_count"
+    if pa_isnum "$_ctn" && [ "$_ctn" -gt "$PA_CT_MAX" ]; then
+      PA_CT_STATE=busy
+      PA_CT_FLOWS=$_ctn
+    else
+      _ct=$PA_CT_FILE
+    fi
   fi
   _n6=/dev/null
-  if pa_have ip && ip neigh show > "$PA_TMP.n6" 2>/dev/null; then _n6="$PA_TMP.n6"; fi
+  _src=0
+  if pa_have ip && ip neigh show > "$PA_TMP.n6" 2>/dev/null; then
+    _n6="$PA_TMP.n6"
+    _src=1
+  fi
   _seen="$PA_TMP.seen"
   [ -r "$_seen" ] || _seen=/dev/null
   _arp="$PA_ROOT/proc/net/arp"
@@ -1061,25 +1099,38 @@ pa_ct_sample() {
   [ -r "$_acc" ] || _acc=/dev/null
   _counting=0
   [ -r "$PA_TMP.usage.since" ] && _counting=1
+  _ctout="$PA_TMP.ct.new"
+  _accout="$PA_TMP.ctacc.new"
+  _ctread=1
+  if [ "$_ct" = /dev/null ]; then
+    _ctread=0
+    _prev=/dev/null
+    _acc=/dev/null
+    _ctout=/dev/null
+    _accout=/dev/null
+    _counting=0
+  fi
+  pa_read _acct "$PA_ROOT/proc/sys/net/netfilter/nf_conntrack_acct"
   rm -f "$PA_TMP.ct.new" "$PA_TMP.ctacc.new" "$PA_TMP.seen.new"
   # shellcheck disable=SC2046
-  set -- $(awk -v arp="$_arp" -v neigh="$_n6" -v seen="$_seen" -v prevct="$_prev" -v acc="$_acc" -v ct="$PA_CT_FILE" \
-    -v ctout="$PA_TMP.ct.new" -v accout="$PA_TMP.ctacc.new" -v seenout="$PA_TMP.seen.new" \
+  set -- $(awk -v arp="$_arp" -v neigh="$_n6" -v seen="$_seen" -v prevct="$_prev" -v acc="$_acc" -v ct="$_ct" \
+    -v ctout="$_ctout" -v accout="$_accout" -v seenout="$PA_TMP.seen.new" \
     -v lan="${PA_LAN_DEV:-}" -v wan="${PA_WAN_DEV:-}" -v now="$PA_WALL" -v up="${PA_NOW:-0}" \
     -v gap="$PA_JOIN_GAP" -v bootwin="$PA_JOIN_BOOT" -v fresh="$_fresh" -v counting="$_counting" \
-    "$PA_AWK_HOST$PA_AWK_CT" "$_arp" "$_n6" "$_seen" "$_prev" "$_acc" "$PA_CT_FILE" 2>/dev/null)
+    -v reach="$PA_REACHABLE_AGE" -v src="$_src" -v ctread="$_ctread" -v acct="$_acct" \
+    "$PA_AWK_HOST$PA_AWK_CT" "$_arp" "$_n6" "$_seen" "$_prev" "$_acc" "$_ct" 2>/dev/null)
   rm -f "$PA_TMP.n6"
   if ! pa_isnum "${1:-}" || ! pa_isnum "${2:-}" || ! pa_isnum "${3:-}"; then
     rm -f "$PA_TMP.ct.new" "$PA_TMP.ctacc.new" "$PA_TMP.seen.new"
     return 0
   fi
+  [ -f "$PA_TMP.seen.new" ] && mv -f "$PA_TMP.seen.new" "$PA_TMP.seen"
+  [ "$_ctread" = 1 ] || return 0
   mv -f "$PA_TMP.ct.new" "$PA_TMP.ct"
   [ -f "$PA_TMP.ctacc.new" ] && mv -f "$PA_TMP.ctacc.new" "$PA_TMP.ctacc"
-  [ -f "$PA_TMP.seen.new" ] && mv -f "$PA_TMP.seen.new" "$PA_TMP.seen"
   PA_CT_FLOWS=$1
   # Counts on any connection, or the switch on (connections opened before it was
   # turned on carry none): counting. Neither: the kernel keeps no counts.
-  pa_read _acct "$PA_ROOT/proc/sys/net/netfilter/nf_conntrack_acct"
   if [ "$1" -gt 0 ] || [ "$_acct" = 1 ]; then
     PA_CT_STATE=ok
   else
@@ -1202,10 +1253,21 @@ FILENAME == ctacc {
   else if (macok($1) && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/) { cdn[$1] = $2; cup[$1] = $3 }
   next
 }
-# When the agent saw each device join, from its reads of the tables: "MAC SECONDS
-# LASTSEEN", or "-" for one that was there before it could tell.
+# When the agent saw each device join and last saw it, from its reads of the tables:
+# "@ SECONDS SOURCE" (SOURCE 1 when that read could tell who is there), then "MAC
+# JOINED LASTSEEN", JOINED "-" for one that was there before it could tell.
 FILENAME == joins {
-  if (macok($1) && $2 ~ /^[0-9]+$/) jfirst[$1] = $2
+  if ($1 == "@") livesrc = ($3 == "1")
+  else if (macok($1) && $3 ~ /^[0-9]+$/) {
+    jlast[$1] = $3 + 0
+    if ($2 ~ /^[0-9]+$/) jfirst[$1] = $2
+  }
+  next
+}
+# Who was on a radio at the previous report ("MAC -"), and since when each one that
+# was has been off them ("MAC SECONDS", the first report that found it gone).
+FILENAME == prevwl {
+  if (macok($1) && ($2 == "-" || $2 ~ /^[0-9]+$/)) wlprev[$1] = $2
   next
 }
 FILENAME == history {
@@ -1277,6 +1339,38 @@ FILENAME == wifi {
 END {
   flush()
   now = ENVIRON["PJ_NOW_MS"] + 0
+  nows = int(now / 1000)
+
+  # Who is here. A device on a radio is. One on none of them (a cable, or behind an
+  # extender) only while the reads of the tables have seen it lately: its ARP entry
+  # outlives a device that left by hours. One that was on a radio, only once it has
+  # been seen since it left: what it did over Wi-Fi says nothing about a cable, so a
+  # phone that walked out is not taken for one. Where nothing can tell who is there
+  # (no neighbour table, no counted connections), every ARP entry is listed, bar
+  # those that left a radio.
+  kn = 0
+  for (i = 1; i <= n; i++) {
+    m = order[i]
+    if (!(m in wband)) {
+      gone = ""
+      if (m in wlprev) gone = (wlprev[m] == "-") ? nows : wlprev[m] + 0
+      if (livesrc && !(m in jlast)) { nleft++; continue }
+      if (gone != "" && !(livesrc && jlast[m] >= gone)) { nleft++; continue }
+    }
+    kn++; korder[kn] = m
+  }
+  n = kn
+  for (i = 1; i <= n; i++) order[i] = korder[i]
+  # For the next report: who is on a radio, and since when the others that were have
+  # been off them.
+  printf("@ %s\n", nows) > wlout
+  for (m in wband) printf("%s -\n", m) > wlout
+  for (m in wlprev) {
+    if (m in wband) continue
+    if (wlprev[m] == "-") printf("%s %s\n", m, nows) > wlout
+    else if (nows - wlprev[m] <= wlkeep) printf("%s %s\n", m, wlprev[m]) > wlout
+  }
+  close(wlout)
 
   # Radios, with airtime from the survey counters since the previous report
   # (OpenWrt), or from the driver channel-utilisation sample (Broadcom).
@@ -1436,7 +1530,7 @@ END {
   if (ctok) caps = capadd(caps, "WIRED_CLIENT_DATA")
   rt = put(rt, "capabilities", farr(caps))
   if (probeout != "") {
-    printf("stations %d\nsignal %d\ndata %d\nrate %d\nradios %d\nairtime %d\nwired %d\nwiredjoin %d\n", nsta, nsig, ndata, nrate, nr, nsurv, nwired, nwjoin) > probeout
+    printf("stations %d\nsignal %d\ndata %d\nrate %d\nradios %d\nairtime %d\nwired %d\nwiredjoin %d\nleft %d\n", nsta, nsig, ndata, nrate, nr, nsurv, nwired, nwjoin, nleft) > probeout
     close(probeout)
   }
   # This agent answers an Update from the owner: the apps offer one only to an agent that says so.
@@ -2090,6 +2184,8 @@ pa_build_report() {
   [ -r "$_cta" ] || _cta=/dev/null
   _joins="$PA_TMP.seen"
   [ -r "$_joins" ] || _joins=/dev/null
+  _wl="$PA_TMP.wlan"
+  [ -r "$_wl" ] || _wl=/dev/null
   # When this boot began counting each device's data: the 24 hours shrink to
   # "since then" until a day has passed. In RAM, so a reboot starts again.
   [ -r "$PA_TMP.usage.since" ] || printf '%s\n' "$PA_WALL" > "$PA_TMP.usage.since"
@@ -2139,22 +2235,25 @@ pa_build_report() {
       -v prevsurvey="$_prev" -v surveyout="$PA_TMP.survey.new" -v history="$_hist" \
       -v prevsta="$_sta" -v staout="$PA_TMP.sta.new" -v usage="$_use" -v usageout="$PA_TMP.usage.new" \
       -v ctacc="$_cta" -v joins="$_joins" -v probeout="${PA_PROBE_OUT:-}" \
+      -v prevwl="$_wl" -v wlout="$PA_TMP.wlan.new" -v wlkeep="$PA_LEFT_KEEP" \
       -v histout="$PA_TMP.history.new" -v histadded="$PA_TMP.history.added" -v lan="$PA_LAN_DEV" -v wan="$PA_WAN_DEV" \
       -v maxc="$PA_MAX_CLIENTS" -v hmax="$PA_HISTORY_MAX" -v hspace="$PA_HISTORY_SPACING" \
       -v hage="$PA_HISTORY_AGE" "$PA_AWK_ESC$PA_AWK_HOST$PA_AWK_REPORT" \
-      "$PA_LEASES" "$PA_TMP.names" "$_arp" "$_prev" "$_hist" "$_sta" "$_use" "$_cta" "$_joins" "$PA_TMP.wifi"
+      "$PA_LEASES" "$PA_TMP.names" "$_arp" "$_prev" "$_hist" "$_sta" "$_use" "$_cta" "$_joins" "$_wl" "$PA_TMP.wifi"
   _rc=$?
   [ -f "$PA_TMP.survey.new" ] && mv -f "$PA_TMP.survey.new" "$PA_TMP.survey"
   # The counters and the buckets they fed move on together, written or not: the
   # bytes are counted where they belong whether or not this report reaches Firebase.
   # No buckets left means every device aged out of the day. The wired devices'
-  # window is in the buckets now, so the next one starts empty.
+  # window is in the buckets now, so the next one starts empty. Who was on a radio
+  # is what the router said, written or not.
   if [ "$_rc" = 0 ]; then
     [ -f "$PA_TMP.sta.new" ] && mv -f "$PA_TMP.sta.new" "$PA_TMP.sta"
     if [ -f "$PA_TMP.usage.new" ]; then mv -f "$PA_TMP.usage.new" "$PA_TMP.usage"; else rm -f "$PA_TMP.usage"; fi
+    [ -f "$PA_TMP.wlan.new" ] && mv -f "$PA_TMP.wlan.new" "$PA_TMP.wlan"
     rm -f "$PA_TMP.ctacc"
   fi
-  rm -f "$PA_TMP.sta.new" "$PA_TMP.usage.new"
+  rm -f "$PA_TMP.sta.new" "$PA_TMP.usage.new" "$PA_TMP.wlan.new"
   [ -n "${PA_PROBE_OUT:-}" ] && cp "$PA_TMP.wifi" "$PA_PROBE_OUT.wifi" 2>/dev/null
   rm -f "$PA_TMP.wifi" "$PA_TMP.names"
   return $_rc
@@ -3511,7 +3610,7 @@ pa_doctor() {
   rm -f "$PA_PROBE_OUT" "$PA_PROBE_OUT.wifi"
   pa_build_report > /dev/null
   rm -f "$PA_TMP.history.new"
-  _stations=0 _signal=0 _data=0 _rate=0 _radios=0 _airtime=0 _wired=0 _wjoin=0
+  _stations=0 _signal=0 _data=0 _rate=0 _radios=0 _airtime=0 _wired=0 _wjoin=0 _left=0
   if [ -r "$PA_PROBE_OUT" ]; then
     while read -r _k _v; do
       pa_isnum "$_v" || continue
@@ -3524,6 +3623,7 @@ pa_doctor() {
         airtime) _airtime=$_v ;;
         wired) _wired=$_v ;;
         wiredjoin) _wjoin=$_v ;;
+        left) _left=$_v ;;
       esac
     done < "$PA_PROBE_OUT"
   fi
@@ -3604,6 +3704,10 @@ pa_doctor() {
     *) _ct="no data used: this firmware has no connection table to read" ;;
   esac
   pa_doc Wired: "$_wired device(s), $_ct"
+  # The router still has an ARP entry for these, but nothing shows they are there.
+  if [ "$_left" -gt 0 ]; then
+    pa_doc "  not listed" "$_left device(s) the router still remembers, not seen in $((PA_JOIN_GAP / 60)) minutes or since leaving Wi-Fi"
+  fi
   # When each joined: seen by the agent itself, so one already there when it began
   # watching (long after boot) has no time until it joins again.
   if [ "$_wired" -gt 0 ]; then
