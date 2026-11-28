@@ -1,8 +1,8 @@
 {
-  "versionCode": 827,
-  "versionName": "1.0.0+9fbfb6a",
+  "versionCode": 829,
+  "versionName": "1.0.0+e7a6db4",
   "builds": {
-    "arm64-v8a": { "sha256": "f44106d1f3f2f909e965a7668f26bf49d231fcbac3aa06b13e1748503c767ebd", "sizeBytes": 32615120 },
-    "armeabi-v7a": { "sha256": "2577617a5a0f53480c5d1732e2ea38f5f38ce45272b691c4b1fd7392ee472b19", "sizeBytes": 27648102 }
+    "arm64-v8a": { "sha256": "927e23c4614b07044a075995307111f6f723a3cb1b7892ffdfb685e7108a4bd5", "sizeBytes": 32615124 },
+    "armeabi-v7a": { "sha256": "eb9ec8f04b7e4d0b3a0725192b3e6af930e734705a48bcd448f63c7fcfdae504", "sizeBytes": 27648106 }
   }
 }
