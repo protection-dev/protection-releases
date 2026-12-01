@@ -23,7 +23,7 @@
 # PA_SOURCED=1 loads the functions without running anything, PA_FAKE_EPOCH pins
 # the wall clock, and PA_SCAN_WAIT is how long a Merlin Wi-Fi scan is given.
 
-PA_AGENT_VERSION="1.9.3 (21)"
+PA_AGENT_VERSION="1.9.4 (22)"
 PA_ROOT="${PA_ROOT:-}"
 
 # Cadence, in seconds. One read of its own document per contact, one write per
@@ -2311,7 +2311,7 @@ pa_ensure_curl() {
 # $PA_TMP.resp and its status in PA_STATUS. AUTH=1 sends the Firebase ID token,
 # from a file so it never shows in the process list; an absolute path sends the
 # header in that file instead (the beaconDB User-Agent). 0 when any HTTP answer
-# came back, 1 when none did.
+# came back, 1 when none did, with what went wrong in PA_HTTP_WHY.
 #
 # If the router's own resolver fails (NextDNS or AdGuard restarting, Tailscale's
 # MagicDNS unreachable, dnsmasq not up yet at boot), curl retries once over DNS-over-
@@ -2331,14 +2331,68 @@ pa_http() {
   if [ -n "$_b" ]; then set -- "$@" -H "Content-Type: $_ct" --data-binary "@$_b"; fi
   PA_STATUS=$("$PA_CURL" "$@" "$_u" 2>/dev/null)
   _rc=$?
+  _rc2=''
   if [ "$_rc" = 6 ] || [ "$_rc" = 7 ]; then
     PA_STATUS=$("$PA_CURL" "$@" --doh-url https://1.1.1.1/dns-query "$_u" 2>/dev/null)
+    _rc2=$?
   fi
   case $PA_STATUS in
     [1-5][0-9][0-9]) return 0 ;;
   esac
   PA_STATUS=000
+  pa_curl_why PA_HTTP_WHY "$_rc"
+  if [ -n "$_rc2" ]; then
+    pa_curl_why _cw2 "$_rc2"
+    PA_HTTP_WHY="$PA_HTTP_WHY (DoH retry: $_cw2)"
+  fi
   return 1
+}
+
+# pa_curl_why VAR CODE: what a request that got no HTTP answer ran into, from
+# curl's exit code, in a few words for the log. A failed name lookup while pings
+# still answer is the router's own DNS; could not connect or timed out with pings
+# lost is the line itself.
+pa_curl_why() {
+  case $2 in
+    0) _cw='no HTTP status' ;;
+    6) _cw='name lookup failed' ;;
+    7) _cw='could not connect' ;;
+    28) _cw='timed out' ;;
+    35) _cw='TLS handshake failed' ;;
+    51 | 58 | 60 | 77 | 83 | 90 | 91) _cw='certificate refused' ;;
+    52) _cw='empty reply' ;;
+    55 | 56) _cw='connection dropped' ;;
+    # An old curl has no --doh-url (built without DoH, or older than 7.62).
+    2 | 4 | 48) _cw='not supported by this curl' ;;
+    *) _cw="curl error $2" ;;
+  esac
+  eval "$1=\$_cw"
+}
+
+# pa_outage_note VAR FROM TO FIRST LAST: why the contacts of an outage failed (the
+# first failure's reason, and the last one's when it changed) and what the quality
+# sampler's pings did meanwhile, between uptimes FROM and TO. Pings that kept
+# answering point at the router's DNS or Firebase; pings lost to the internet but
+# not to the gateway, at the line beyond it.
+pa_outage_note() {
+  _on=$4
+  [ "$5" != "$4" ] && _on="first $4, last $5"
+  _op=''
+  if [ -r "$PA_TMP.ping" ]; then
+    _op=$(awk -v from="$2" -v to="$3" '
+      $1 >= from && $1 <= to {
+        n++
+        if ($3 != "-") i++
+        if ($2 != "x") { gn++; if ($2 != "-") g++ }
+      }
+      END {
+        if (n) {
+          printf "; pings answered %d of %d to the internet", i, n
+          if (gn) printf ", %d of %d to the gateway", g, gn
+        }
+      }' "$PA_TMP.ping" 2>/dev/null)
+  fi
+  eval "$1=\$_on\$_op"
 }
 
 # The response, minus whitespace, as PA_J. Only ever applied to Firebase's own
@@ -2979,17 +3033,20 @@ pa_run() {
     fi
     pa_accumulate
     pa_ct_sample
+    PA_HTTP_WHY=''
     if pa_contact; then
       pa_clock
       pa_wall
       # Back after a failure long enough to be an outage: keep it (in RAM, so an
       # agent restart does not lose it) and send a full report straight away so
-      # the owner sees how long it lasted.
+      # the owner sees how long it lasted. The log says why it failed and whether
+      # pings got through, which tells the line apart from the router's own DNS.
       if [ -n "$_fail_from" ] && [ $((PA_NOW - _fail_from)) -ge "$PA_OUTAGE_MIN" ]; then
         pa_ms _down_ms $((PA_WALL - (PA_NOW - _fail_from)))
         pa_ms _up_ms "$PA_WALL"
         printf '%s %s\n' "$_down_ms" "$_up_ms" > "$PA_TMP.outage"
-        pa_log "internet back after $((PA_NOW - _fail_from))s"
+        pa_outage_note _note "$_fail_from" "$PA_NOW" "$_why_first" "$_why_last"
+        pa_log "internet back after $((PA_NOW - _fail_from))s: $_note"
         _fail_from=''
         _fails=0
         PA_PENDING_FULL=1
@@ -3003,9 +3060,13 @@ pa_run() {
     else
       pa_clock
       _fails=$((_fails + 1))
+      _why_last=${PA_HTTP_WHY:-no answer}
       # Only a router that has reached Firebase before can be having an outage;
       # failures at boot, before DNS is up, are just a slow start.
-      [ "$_ever_ok" = 1 ] && [ -z "$_fail_from" ] && _fail_from=$PA_NOW
+      if [ "$_ever_ok" = 1 ] && [ -z "$_fail_from" ]; then
+        _fail_from=$PA_NOW
+        _why_first=$_why_last
+      fi
       _wait=15
       _i=1
       while [ "$_i" -lt "$_fails" ] && [ "$_wait" -lt "$PA_BACKOFF_MAX" ]; do
